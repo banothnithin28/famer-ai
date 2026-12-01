@@ -17,7 +17,7 @@ const QUICK_QUESTIONS = [
   'Explain my latest scan',
 ];
 
-export default function AIChatbot({ plantId = null }) {
+export default function AIChatbot({ plantId = null, user = null }) {
   const [messages, setMessages] = useState([
     {
       id: 1,
@@ -64,9 +64,14 @@ export default function AIChatbot({ plantId = null }) {
 
     try {
       const history = messages
+        .filter((m) => !m.isError)
         .slice(-8)
         .map((m) => ({ role: m.sender === 'user' ? 'user' : 'assistant', text: m.text }));
-      const response = await askFarmerAI(query, history, 'en', selectedPlantId || null, null);
+      let lang = user?.language || 'en';
+      try {
+        lang = localStorage.getItem('farmer_lang') || user?.language || 'en';
+      } catch {}
+      const response = await askFarmerAI(query, history, lang, selectedPlantId || null, null);
       setMessages((prev) => [
         ...prev,
         {
@@ -82,7 +87,8 @@ export default function AIChatbot({ plantId = null }) {
         {
           id: Date.now() + 1,
           sender: 'ai',
-          text: err?.message || 'Unable to connect to Farmer AI. Please check your network connection and make sure the server is reachable.',
+          isError: true,
+          text: err?.message || 'Farmer AI is currently unavailable. Please check your connection and try again.',
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -265,6 +271,7 @@ export default function AIChatbot({ plantId = null }) {
         >
           {messages.map((msg) => {
             const isAI = msg.sender === 'ai';
+            const isError = Boolean(msg.isError);
             return (
               <div
                 key={msg.id}
@@ -282,13 +289,15 @@ export default function AIChatbot({ plantId = null }) {
                       width: 34,
                       height: 34,
                       borderRadius: 10,
-                      background: 'var(--primary)',
+                      background: isError ? '#dc2626' : 'var(--primary)',
                       color: '#FFFFFF',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
                       flexShrink: 0,
-                      boxShadow: '0 2px 6px color-mix(in srgb, var(--primary) 30%, transparent)',
+                      boxShadow: isError
+                        ? '0 2px 6px rgba(220, 38, 38, 0.3)'
+                        : '0 2px 6px color-mix(in srgb, var(--primary) 30%, transparent)',
                     }}
                   >
                     <Bot size={18} />
@@ -301,9 +310,21 @@ export default function AIChatbot({ plantId = null }) {
                     maxWidth: '82%',
                     borderRadius: 'var(--radius-lg)',
                     padding: '0.9rem 1.1rem',
-                    background: isAI ? 'var(--surface-secondary)' : 'var(--primary)',
-                    color: isAI ? 'var(--text-primary)' : '#FFFFFF',
-                    border: isAI ? '1px solid var(--border)' : 'none',
+                    background: isError
+                      ? 'rgba(220, 38, 38, 0.08)'
+                      : isAI
+                      ? 'var(--surface-secondary)'
+                      : 'var(--primary)',
+                    color: isError
+                      ? '#b91c1c'
+                      : isAI
+                      ? 'var(--text-primary)'
+                      : '#FFFFFF',
+                    border: isError
+                      ? '1px solid rgba(220, 38, 38, 0.35)'
+                      : isAI
+                      ? '1px solid var(--border)'
+                      : 'none',
                     fontSize: '0.9rem',
                     lineHeight: 1.6,
                     position: 'relative',

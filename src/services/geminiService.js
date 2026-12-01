@@ -45,8 +45,8 @@ export async function askFarmerAI(prompt, history = [], language = 'en', plantId
     if (!res.ok) {
       throw new Error(data.error || 'Farmer AI is temporarily unavailable. Please try again.');
     }
-    if (!data.success || !data.reply) {
-      throw new Error(data.error || 'Farmer AI returned an empty response. Please try again.');
+    if (!data.success || !data.reply || !String(data.powered_by || '').startsWith('gemini')) {
+      throw new Error(data.error || 'Farmer AI could not generate a live AI response. Please try again.');
     }
 
     return data.reply;

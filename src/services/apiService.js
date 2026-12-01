@@ -1,6 +1,28 @@
 // Farmer AI - Centralized REST API Service Layer
 
-export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+function resolveApiBaseUrl() {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/$/, '');
+  if (!configured) return '';
+
+  // Never use an unconfigured placeholder URL from .env.example
+  if (configured.includes('your-farmer-ai-backend.example.com')) {
+    return '';
+  }
+
+  // When opened from another device / deployed origin, never route API calls to the visitor's localhost
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const pageHost = window.location.hostname;
+    const pageIsLocal =
+      pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost.endsWith('.localhost');
+    if (!pageIsLocal && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured)) {
+      return '';
+    }
+  }
+
+  return configured;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 function apiUrl(endpoint) {
   return `${API_BASE_URL}${endpoint}`;

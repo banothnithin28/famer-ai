@@ -83,13 +83,13 @@ chatForm.addEventListener('submit', async (e) => {
             body: JSON.stringify({ message: userText, language: lang })
         });
 
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
         typingElem.remove();
 
-        if (result.success) {
+        if (response.ok && result.success && result.reply) {
             appendMessage(result.reply, 'bot');
         } else {
-            appendMessage('Apologies, I encountered an issue. Please try again.', 'bot');
+            appendMessage(result.error || 'Farmer AI is temporarily unavailable. Please try again.', 'bot');
         }
     } catch (err) {
         typingElem.remove();

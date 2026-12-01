@@ -287,7 +287,7 @@ export default function App() {
 
         {/* 5. Farmer AI (🤖 Farmer AI) */}
         {activeTab === 'chat' && (
-          <AIChatbot plantId={chatPlantId} />
+          <AIChatbot plantId={chatPlantId} user={user} />
         )}
 
         {/* 6. Farmer Tools (🧰 Farmer Tools) */}
