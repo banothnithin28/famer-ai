@@ -1,3 +1,4 @@
+import atexit
 import contextlib
 import io
 import os
@@ -14,12 +15,21 @@ _TEMPORARY_ROOT = Path(_TEMPORARY_DIRECTORY.name)
 os.environ["DB_PATH"] = str(_TEMPORARY_ROOT / "farmer_chat_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEMPORARY_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
+os.environ["DATABASE_URL"] = ""
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 with contextlib.redirect_stdout(io.StringIO()):
     import app as app_module
 
 app_module.app.config["TESTING"] = True
+
+
+def _dispose_test_database():
+    if app_module._database_engine is not None:
+        app_module._database_engine.dispose()
+
+
+atexit.register(_dispose_test_database)
 
 
 class ChatbotDeploymentTests(unittest.TestCase):
@@ -101,6 +111,8 @@ class ChatbotDeploymentTests(unittest.TestCase):
         self.assertEqual(health.status_code, 200)
         health_data = health.get_json()
         self.assertEqual(health_data.get("status"), "ok")
+        self.assertEqual(health_data["database"]["backend"], "sqlite")
+        self.assertTrue(health_data["database"]["connected"])
         self.assertIn("ai_configured", health_data)
         self.assertIn("ai_model", health_data)
 
@@ -117,6 +129,43 @@ class ChatbotDeploymentTests(unittest.TestCase):
             preflight.headers.get("Access-Control-Allow-Credentials"),
             "true",
         )
+
+    def test_health_reports_postgresql_when_database_connection_succeeds(self):
+        connection = SimpleNamespace(
+            dialect_name="postgresql",
+            execute=lambda _statement: None,
+            close=lambda: None,
+        )
+        with (
+            patch.object(
+                app_module,
+                "DATABASE_URL",
+                "postgresql+pg8000://localhost/farmer_ai_test?sslmode=require",
+            ),
+            patch.object(app_module, "REQUIRE_POSTGRES", True),
+            patch.dict(os.environ, {"DATABASE_PROVIDER": "render"}),
+            patch.object(app_module, "get_db", return_value=connection),
+        ):
+            response = self.client.get("/api/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.get_json()["database"],
+            {"configured": True, "backend": "postgresql", "connected": True},
+        )
+
+    def test_health_returns_service_unavailable_when_database_connection_fails(self):
+        from sqlalchemy.exc import SQLAlchemyError
+
+        with self.assertLogs(app_module.app.logger, level="ERROR"):
+            with patch.object(
+                app_module, "get_db", side_effect=SQLAlchemyError("offline")
+            ):
+                response = self.client.get("/api/health")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.get_json()["database"]["connected"])
+        self.assertNotIn("offline", response.get_data(as_text=True))
 
 
 if __name__ == "__main__":

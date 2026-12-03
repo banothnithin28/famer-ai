@@ -4,23 +4,272 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import ssl
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import date, datetime
+from typing import Any, Mapping, Sequence
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, URL, make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import (
+    ArgumentError,
+    IntegrityError as SQLAlchemyIntegrityError,
+    OperationalError as SQLAlchemyOperationalError,
+    SQLAlchemyError,
+)
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from database.models import Base
 
-_SECURE_POSTGRES_SSL_MODES = {"verify-full"}
+
+_POSTGRES_SSL_MODES = {"verify-full", "require"}
 
 
 class DatabaseConfigurationError(RuntimeError):
     """Raised when DATABASE_URL is missing or unsupported."""
+
+
+class DatabaseRow(Mapping[str, Any]):
+    """Mapping-style row that also preserves the positional access used by the app."""
+
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        self._values = {
+            key: _normalize_database_value(value) for key, value in values.items()
+        }
+        self._keys = tuple(self._values)
+
+    def __getitem__(self, key: str | int) -> Any:
+        if isinstance(key, int):
+            return self._values[self._keys[key]]
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def keys(self):
+        return self._values.keys()
+
+
+def _normalize_database_value(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, date):
+        return value.isoformat()
+    return value
+
+
+def _bind_qmark_parameters(
+    statement: str, parameters: Sequence[Any] | Mapping[str, Any] | None
+) -> tuple[Any, dict[str, Any]]:
+    """Translate legacy positional markers into SQLAlchemy named parameters."""
+    if isinstance(parameters, Mapping):
+        return text(statement), dict(parameters)
+
+    values = tuple(parameters or ())
+    bound: dict[str, Any] = {}
+    output: list[str] = []
+    index = 0
+    quote: str | None = None
+    line_comment = False
+    block_comment_depth = 0
+    position = 0
+
+    while position < len(statement):
+        char = statement[position]
+        following = statement[position + 1] if position + 1 < len(statement) else ""
+
+        if line_comment:
+            output.append(char)
+            if char in "\r\n":
+                line_comment = False
+            position += 1
+            continue
+
+        if block_comment_depth:
+            output.append(char)
+            if char == "/" and following == "*":
+                output.append(following)
+                block_comment_depth += 1
+                position += 2
+                continue
+            if char == "*" and following == "/":
+                output.append(following)
+                block_comment_depth -= 1
+                position += 2
+                continue
+            position += 1
+            continue
+
+        if quote:
+            output.append(char)
+            if char == quote:
+                if following == quote:
+                    output.append(following)
+                    position += 2
+                    continue
+                quote = None
+            position += 1
+            continue
+
+        if char in ("'", '"'):
+            quote = char
+            output.append(char)
+            position += 1
+            continue
+        if char == "-" and following == "-":
+            line_comment = True
+            output.extend((char, following))
+            position += 2
+            continue
+        if char == "/" and following == "*":
+            block_comment_depth = 1
+            output.extend((char, following))
+            position += 2
+            continue
+        if char == "?":
+            if index >= len(values):
+                raise ValueError("SQL placeholder count does not match parameters.")
+            name = f"db_param_{index}"
+            output.append(f":{name}")
+            bound[name] = values[index]
+            index += 1
+            position += 1
+            continue
+
+        output.append(char)
+        position += 1
+
+    if index != len(values):
+        raise ValueError("SQL placeholder count does not match parameters.")
+    return text("".join(output)), bound
+
+
+def _insert_primary_key(statement: str) -> str | None:
+    if re.search(r"\bRETURNING\b", statement, re.IGNORECASE):
+        return None
+
+    match = re.match(
+        r'\s*INSERT\s+INTO\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))',
+        statement,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+
+    table_name = match.group(1) or match.group(2)
+    table = Base.metadata.tables.get(table_name)
+    if table is None:
+        return None
+    primary_keys = list(table.primary_key.columns)
+    if len(primary_keys) != 1:
+        return None
+    return primary_keys[0].name
+
+
+def _postgresql_compatible_statement(statement: str) -> str:
+    return re.sub(
+        r"\bdatetime\(\s*created_at\s*\)",
+        "created_at",
+        statement,
+        flags=re.IGNORECASE,
+    )
+
+
+class DatabaseResult:
+    def __init__(self, result: Any, lastrowid: int | None = None) -> None:
+        self._result = result
+        self.lastrowid = lastrowid
+        self.rowcount = result.rowcount
+
+    def fetchone(self) -> DatabaseRow | None:
+        row = self._result.fetchone()
+        return DatabaseRow(row._mapping) if row is not None else None
+
+    def fetchall(self) -> list[DatabaseRow]:
+        return [DatabaseRow(row._mapping) for row in self._result.fetchall()]
+
+
+class DatabaseConnection:
+    """SQLAlchemy-backed bridge for the app's existing SQLite-style query calls."""
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+        self.dialect_name = connection.dialect.name
+        self._lastrowid: int | None = None
+
+    @property
+    def lastrowid(self) -> int | None:
+        return self._lastrowid
+
+    @property
+    def row_factory(self):
+        return sqlite3.Row
+
+    @row_factory.setter
+    def row_factory(self, _factory: Any) -> None:
+        return
+
+    def cursor(self) -> DatabaseConnection:
+        return self
+
+    def execute(
+        self, statement: str, parameters: Sequence[Any] | Mapping[str, Any] | None = None
+    ) -> DatabaseResult:
+        normalized = statement.strip().rstrip(";")
+        if normalized.upper() == "BEGIN IMMEDIATE":
+            if self.dialect_name == "sqlite":
+                result = self._connection.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                if not self._connection.in_transaction():
+                    self._connection.begin()
+                # Preserve the serialization expected by SQLite's immediate lock.
+                result = self._connection.exec_driver_sql(
+                    "SELECT pg_advisory_xact_lock(731942685023114221)"
+                )
+            self._lastrowid = None
+            return DatabaseResult(result)
+
+        self._lastrowid = None
+        returning = None
+        if self.dialect_name == "postgresql":
+            statement = _postgresql_compatible_statement(statement)
+            returning = _insert_primary_key(statement)
+            if returning:
+                statement = statement.rstrip().rstrip(";")
+                statement += (
+                    " RETURNING "
+                    + self._connection.dialect.identifier_preparer.quote(returning)
+                )
+
+        sql, bound = _bind_qmark_parameters(statement, parameters)
+        result = self._connection.execute(sql, bound)
+        if returning:
+            returned = result.fetchone()
+            self._lastrowid = returned[0] if returned is not None else None
+        elif self.dialect_name == "sqlite":
+            self._lastrowid = result.lastrowid
+        return DatabaseResult(result, self._lastrowid)
+
+    def commit(self) -> None:
+        self._connection.commit()
+
+    def rollback(self) -> None:
+        self._connection.rollback()
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+DATABASE_INTEGRITY_ERRORS = (sqlite3.IntegrityError, SQLAlchemyIntegrityError)
+DATABASE_ERRORS = (sqlite3.Error, SQLAlchemyError)
+DATABASE_OPERATIONAL_ERRORS = (sqlite3.OperationalError, SQLAlchemyOperationalError)
 
 
 def resolve_database_url(database_url: str | URL | None = None) -> URL:
@@ -46,6 +295,9 @@ def resolve_database_url(database_url: str | URL | None = None) -> URL:
             )
 
         query = dict(url.query)
+        database_provider = os.environ.get("DATABASE_PROVIDER", "").strip().lower()
+        if database_provider == "neon":
+            query.pop("channel_binding", None)
         sslmode = query.get("sslmode")
         if isinstance(sslmode, tuple):
             raise DatabaseConfigurationError(
@@ -53,10 +305,18 @@ def resolve_database_url(database_url: str | URL | None = None) -> URL:
             )
         normalized_sslmode = sslmode.strip().lower() if sslmode is not None else ""
         if not normalized_sslmode:
-            normalized_sslmode = "verify-full"
-        if normalized_sslmode not in _SECURE_POSTGRES_SSL_MODES:
+            normalized_sslmode = os.environ.get(
+                "DATABASE_SSL_MODE", "verify-full"
+            ).strip().lower()
+        if normalized_sslmode not in _POSTGRES_SSL_MODES:
             raise DatabaseConfigurationError(
-                "PostgreSQL sslmode must be verify-full."
+                "PostgreSQL sslmode must be verify-full or require."
+            )
+        if normalized_sslmode == "require" and database_provider == "neon":
+            normalized_sslmode = "verify-full"
+        elif normalized_sslmode == "require" and database_provider != "render":
+            raise DatabaseConfigurationError(
+                "PostgreSQL sslmode=require is only enabled for the Render or Neon provider."
             )
         query["sslmode"] = normalized_sslmode
         url = url.set(query=query)
@@ -82,9 +342,9 @@ def create_database_engine(database_url: str | URL | None = None) -> Engine:
             )
 
         sslmode = query.pop("sslmode", None)
-        if sslmode != "verify-full":
+        if sslmode not in _POSTGRES_SSL_MODES:
             raise DatabaseConfigurationError(
-                "PostgreSQL sslmode must be verify-full."
+                "PostgreSQL sslmode must be verify-full or require."
             )
 
         timeout_values = [
@@ -111,11 +371,16 @@ def create_database_engine(database_url: str | URL | None = None) -> Engine:
             )
 
         try:
-            ssl_context = ssl.create_default_context(
-                cafile=str(ca_path) if ca_path else None
-            )
-            ssl_context.check_hostname = True
-            ssl_context.verify_mode = ssl.CERT_REQUIRED
+            if sslmode == "verify-full":
+                ssl_context = ssl.create_default_context(
+                    cafile=str(ca_path) if ca_path else None
+                )
+                ssl_context.check_hostname = True
+                ssl_context.verify_mode = ssl.CERT_REQUIRED
+            else:
+                ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ssl_context.check_hostname = False
+                ssl_context.verify_mode = ssl.CERT_NONE
         except (OSError, ssl.SSLError, ValueError):
             raise DatabaseConfigurationError(
                 "PostgreSQL CA certificate is invalid or unreadable."

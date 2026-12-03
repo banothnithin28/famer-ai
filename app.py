@@ -4,7 +4,7 @@ import json
 import pickle
 import re
 import secrets
-import sqlite3
+
 import smtplib
 import hashlib
 import threading
@@ -40,7 +40,16 @@ from google import genai
 from google.genai import types
 
 from database.init_db import init_db
+from database.db import (
+    DATABASE_ERRORS,
+    DATABASE_INTEGRITY_ERRORS,
+    DATABASE_OPERATIONAL_ERRORS,
+    DatabaseConnection,
+    create_database_engine,
+    resolve_database_url,
+)
 from farm_context_service import build_farmer_context as build_farm_data_context
+from sqlalchemy.engine import URL
 
 # Load environment variables from .env file
 _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -500,7 +509,24 @@ UPLOAD_FOLDER = os.path.join(app.root_path, os.getenv('UPLOAD_FOLDER', 'static/u
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 DB_PATH = os.path.join(app.root_path, os.getenv('DB_PATH', 'database/farmer.db'))
-init_db(DB_PATH)
+DATABASE_URL = os.getenv('DATABASE_URL')
+REQUIRE_POSTGRES = os.getenv('REQUIRE_POSTGRES', '').strip().lower() in {
+    '1', 'true', 'yes'
+}
+if DATABASE_URL:
+    resolved_database_url = resolve_database_url(DATABASE_URL)
+    if (
+        REQUIRE_POSTGRES
+        and resolved_database_url.drivername.split('+', 1)[0] != 'postgresql'
+    ):
+        raise RuntimeError(
+            'REQUIRE_POSTGRES is enabled, but DATABASE_URL is not PostgreSQL.'
+        )
+elif REQUIRE_POSTGRES:
+    raise RuntimeError('REQUIRE_POSTGRES is enabled, but DATABASE_URL is not configured.')
+else:
+    init_db(DB_PATH)
+_database_engine = None
 
 # ML Models paths (values loaded from .env)
 CROP_MODEL_PATH = os.path.join(app.root_path, os.getenv('CROP_MODEL_PATH', 'models/crop_model.pkl'))
@@ -529,9 +555,13 @@ load_ml_models()
 
 # Database Helper
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    global _database_engine
+    if _database_engine is None:
+        database_url = DATABASE_URL or URL.create(
+            'sqlite+pysqlite', database=DB_PATH
+        )
+        _database_engine = create_database_engine(database_url)
+    return DatabaseConnection(_database_engine.connect())
 
 
 def serialize_scan(scan):
@@ -784,7 +814,7 @@ def register():
             record_login_session(user_id)
             flash("Registration successful! Welcome to Farmer AI.", "success")
             return redirect(url_for('dashboard'))
-        except sqlite3.IntegrityError:
+        except DATABASE_INTEGRITY_ERRORS:
             flash("An account with this email already exists. Please log in.", "error")
         finally:
             conn.close()
@@ -947,7 +977,7 @@ def api_auth_register():
             },
             'message': 'Registration successful! Welcome to Farmer AI.'
         })
-    except sqlite3.IntegrityError:
+    except DATABASE_INTEGRITY_ERRORS:
         return jsonify({'success': False, 'error': 'An account with this email already exists.'}), 400
     finally:
         conn.close()
@@ -1087,8 +1117,14 @@ def api_auth_forgot_password():
         }), 404
 
     # Enforce resend cooldown (60 seconds)
+    elapsed_expression = (
+        "EXTRACT(EPOCH FROM "
+        "((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - created_at))"
+        if conn.dialect_name == 'postgresql'
+        else "strftime('%s', 'now') - strftime('%s', created_at)"
+    )
     recent_otp = conn.execute(
-        """SELECT id, strftime('%s', 'now') - strftime('%s', created_at) AS elapsed
+        f"""SELECT id, {elapsed_expression} AS elapsed
            FROM password_reset_otps
            WHERE user_id = ? AND is_used = 0
            ORDER BY id DESC LIMIT 1""",
@@ -2281,8 +2317,42 @@ def chat_response(data):
 @app.route('/api/health', methods=['GET'])
 def api_health():
     ai_ready = bool(get_gemini_client())
+    connection = None
+    database_backend = (
+        resolve_database_url(DATABASE_URL).drivername.split('+', 1)[0]
+        if DATABASE_URL
+        else 'sqlite'
+    )
+    database_configured = bool(DATABASE_URL) or (
+        not REQUIRE_POSTGRES and bool(DB_PATH)
+    )
+    try:
+        connection = get_db()
+        database_backend = connection.dialect_name
+        connection.execute('SELECT 1')
+    except DATABASE_ERRORS:
+        app.logger.exception('Database health check failed')
+        return jsonify({
+            'status': 'error',
+            'database': {
+                'configured': database_configured,
+                'backend': database_backend,
+                'connected': False,
+            },
+            'ai_configured': ai_ready,
+            'ai_model': _VERIFIED_GEMINI_MODEL or _PRIMARY_GEMINI_MODEL,
+        }), 503
+    finally:
+        if connection is not None:
+            connection.close()
+
     return jsonify({
         'status': 'ok',
+        'database': {
+            'configured': database_configured,
+            'backend': database_backend,
+            'connected': True,
+        },
         'ai_configured': ai_ready,
         'ai_model': _VERIFIED_GEMINI_MODEL or _PRIMARY_GEMINI_MODEL,
     }), 200
@@ -4146,7 +4216,7 @@ def api_create_tractor_job():
         conn.commit()
         created_row = conn.execute("SELECT * FROM tractor_jobs WHERE id = ?", (job_pk,)).fetchone()
         serialized = serialize_tractor_job(created_row, user_id=user['id'], conn=conn)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         conn.rollback()
         app.logger.exception('Failed to persist tractor job')
         return jsonify({'success': False, 'error': 'Unable to save the tractor job. Please try again.'}), 500
@@ -4169,7 +4239,7 @@ def api_get_tractor_job_detail(identifier):
     conn = get_db()
     try:
         row = find_tractor_job(conn, identifier)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         app.logger.exception('Failed to look up tractor job')
         conn.close()
         return jsonify({'success': False, 'error': 'Unable to look up the tractor job. Please try again.'}), 500
@@ -4211,7 +4281,7 @@ def api_join_tractor_job(identifier):
     try:
         conn.execute('BEGIN IMMEDIATE')
         row = find_tractor_job(conn, identifier)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         conn.rollback()
         app.logger.exception('Failed to look up tractor job for acceptance')
         conn.close()
@@ -4254,7 +4324,7 @@ def api_join_tractor_job(identifier):
         conn.commit()
         updated = conn.execute("SELECT * FROM tractor_jobs WHERE id = ?", (job_pk,)).fetchone()
         serialized = serialize_tractor_job(updated, user_id=user['id'], conn=conn)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         conn.rollback()
         app.logger.exception('Failed to persist tractor job acceptance')
         return jsonify({'success': False, 'error': 'Unable to accept the tractor job. Please try again.'}), 500
@@ -5401,7 +5471,7 @@ def api_join_labour_job(identifier):
             SET worker_id = ?, status = 'WORKER_JOINED', updated_at = CURRENT_TIMESTAMP
             WHERE id = ? AND worker_id IS NULL AND status = 'CREATED'
         """, (user['id'], job_pk))
-    except sqlite3.OperationalError as error:
+    except DATABASE_OPERATIONAL_ERRORS as error:
         conn.rollback()
         conn.close()
         if 'locked' in str(error).lower() or 'busy' in str(error).lower():

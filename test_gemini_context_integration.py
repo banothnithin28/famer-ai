@@ -1,6 +1,28 @@
+import atexit
+import os
+import secrets
+import tempfile
 import time
+from pathlib import Path
+
+_TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="farmer-ai-context-tests-")
+_TEST_ROOT = Path(_TEST_DIRECTORY.name)
+os.environ["DB_PATH"] = str(_TEST_ROOT / "farmer_context_test.db")
+os.environ["UPLOAD_FOLDER"] = str(_TEST_ROOT / "uploads")
+os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
+os.environ["DATABASE_URL"] = ""
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from app import app, get_db, build_farmer_context
+import app as app_module
+
+
+def _dispose_test_database():
+    if app_module._database_engine is not None:
+        app_module._database_engine.dispose()
+
+
+atexit.register(_dispose_test_database)
 
 
 def test_build_farmer_context_uses_authenticated_farmer_data_only():

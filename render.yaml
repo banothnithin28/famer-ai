@@ -4,19 +4,25 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt && npm ci && npm run build
-    startCommand: python database/init_db.py && gunicorn --bind 0.0.0.0:$PORT --workers 1 --timeout 120 app:app
-    healthCheckPath: /
+    startCommand: alembic upgrade head && gunicorn --bind 0.0.0.0:$PORT --workers 1 --timeout 120 app:app
+    healthCheckPath: /api/health
     envVars:
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
         sync: false
-      - key: DB_PATH
-        value: database/farmer.db
+      - key: DATABASE_PROVIDER
+        value: neon
+      - key: DATABASE_SSL_MODE
+        value: verify-full
+      - key: REQUIRE_POSTGRES
+        value: "true"
       - key: UPLOAD_FOLDER
         value: static/uploads
       - key: FLASK_DEBUG
         value: "False"
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: GEMINI_API_KEY

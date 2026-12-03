@@ -1,9 +1,12 @@
+import importlib
 import os
 import re
 import sqlite3
 import ssl
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy.engine import URL
@@ -17,6 +20,7 @@ from database.db import (
     resolve_database_url,
     session_scope,
 )
+from database.init_db import init_db
 from database.models import Base, FarmerProfile, User
 from database.models.base import FLOAT_64, INTEGER_64
 
@@ -147,6 +151,24 @@ def _create_reference_schema(connection):
 
 
 class DatabaseFoundationTests(unittest.TestCase):
+    def test_initial_postgresql_migration_ignores_semicolons_in_comments(self):
+        migration = importlib.import_module(
+            "database.migrations.versions.0001_initial_schema"
+        )
+        statements = []
+        migration_operations = SimpleNamespace(
+            get_bind=lambda: SimpleNamespace(
+                dialect=SimpleNamespace(name="postgresql")
+            ),
+            execute=statements.append,
+        )
+
+        with patch.object(migration, "op", migration_operations):
+            migration.upgrade()
+
+        self.assertTrue(statements[0].startswith("CREATE TABLE users"))
+        self.assertTrue(all(statement for statement in statements))
+
     def test_postgresql_url_uses_pg8000_and_ssl_without_connecting(self):
         url = resolve_database_url(
             "postgresql://staging-user@staging.invalid/farmer_ai_test"
@@ -154,6 +176,26 @@ class DatabaseFoundationTests(unittest.TestCase):
         self.assertEqual(url.drivername, "postgresql+pg8000")
         self.assertEqual(url.query["sslmode"], "verify-full")
         self.assertIsNone(url.password)
+
+    def test_neon_url_enforces_verified_tls_and_removes_unsupported_channel_binding(self):
+        neon_url = (
+            "postgresql://neon-user@neon.invalid/farmer_ai_test"
+            "?channel_binding=require&sslmode=require"
+        )
+        with patch.dict(os.environ, {"DATABASE_PROVIDER": "neon"}), patch(
+            "database.db.create_engine"
+        ) as engine_factory:
+            url = resolve_database_url(neon_url)
+
+            create_database_engine(neon_url)
+
+        self.assertEqual(url.drivername, "postgresql+pg8000")
+        self.assertEqual(url.query["sslmode"], "verify-full")
+        self.assertNotIn("channel_binding", url.query)
+        connect_args = engine_factory.call_args.kwargs["connect_args"]
+        ssl_context = connect_args["ssl_context"]
+        self.assertEqual(ssl_context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ssl_context.check_hostname)
 
     def test_database_engine_accepts_sqlalchemy_url_without_rendering_it(self):
         url = URL.create(
@@ -215,20 +257,26 @@ class DatabaseFoundationTests(unittest.TestCase):
                 )
                 self.assertEqual(url.query["sslmode"], sslmode.lower())
 
-        for sslmode in (
-            "disable",
-            "allow",
-            "prefer",
-            "require",
-            "verify-ca",
-            "invalid",
-        ):
+        for sslmode in ("disable", "allow", "prefer", "verify-ca", "invalid"):
             with self.subTest(sslmode=sslmode):
                 with self.assertRaises(DatabaseConfigurationError):
                     resolve_database_url(
                         "postgresql://staging-user@staging.invalid/farmer_ai_test"
                         f"?sslmode={sslmode}"
                     )
+
+        with patch.dict(os.environ, {"DATABASE_PROVIDER": ""}):
+            with self.assertRaises(DatabaseConfigurationError):
+                resolve_database_url(
+                    "postgresql://staging-user@staging.invalid/farmer_ai_test"
+                    "?sslmode=require"
+                )
+        with patch.dict(os.environ, {"DATABASE_PROVIDER": "render"}):
+            url = resolve_database_url(
+                "postgresql://render-user@render.internal/farmer_ai_test"
+                "?sslmode=require"
+            )
+            self.assertEqual(url.query["sslmode"], "require")
 
         with self.assertRaises(DatabaseConfigurationError):
             resolve_database_url(
@@ -251,6 +299,17 @@ class DatabaseFoundationTests(unittest.TestCase):
         with self.assertRaises(DatabaseConfigurationError) as unsupported:
             resolve_database_url("mysql://staging.invalid/farmer_ai_test")
         self.assertNotIn("staging.invalid", str(unsupported.exception))
+
+    def test_sqlite_initializer_refuses_postgresql_without_creating_any_database(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            target = Path(temporary_directory) / "must-not-be-created.sqlite"
+            with patch.dict(
+                os.environ,
+                {"DATABASE_URL": "postgresql://not-used.invalid/farmer_ai"},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "only initializes SQLite"):
+                    init_db(target)
+            self.assertFalse(target.exists())
 
     def test_models_match_schema_and_init_indexes_in_temporary_sqlite(self):
         self.assertEqual(set(Base.metadata.tables), EXPECTED_TABLES)

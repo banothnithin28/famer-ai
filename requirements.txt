@@ -10,3 +10,4 @@ google-genai>=2.0.0
 gunicorn>=22.0.0
 SQLAlchemy>=2.0,<3.0
 pg8000==1.31.6
+alembic>=1.13,<2.0

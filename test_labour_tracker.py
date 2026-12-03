@@ -451,6 +451,8 @@ def run_tests():
         "SECRET_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "DATABASE_URL",
+        "PYTHON_DOTENV_DISABLED",
     )
     previous_environment = {
         key: os.environ.get(key)
@@ -472,6 +474,8 @@ def run_tests():
             os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
             os.environ["GEMINI_API_KEY"] = ""
             os.environ["GOOGLE_API_KEY"] = ""
+            os.environ["DATABASE_URL"] = ""
+            os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
             try:
                 if "app" in sys.modules:
@@ -516,6 +520,8 @@ def run_tests():
                         app_module.get_db = original_get_db
             finally:
                 if imported_app:
+                    if app_module._database_engine is not None:
+                        app_module._database_engine.dispose()
                     sys.modules.pop("app", None)
                 app_module = None
     finally:

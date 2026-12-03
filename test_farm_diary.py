@@ -3,11 +3,33 @@ Automated Test Suite for Farmer AI Farm Diary + Expenses Module
 Validates all features, validation rules, financial summaries, and strict multi-user data isolation.
 """
 
-import os
+import atexit
 import json
+import os
+import secrets
+import tempfile
 import time
 import io
+from pathlib import Path
+
+_TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="farmer-ai-diary-tests-")
+_TEST_ROOT = Path(_TEST_DIRECTORY.name)
+os.environ["DB_PATH"] = str(_TEST_ROOT / "farmer_diary_test.db")
+os.environ["UPLOAD_FOLDER"] = str(_TEST_ROOT / "uploads")
+os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
+os.environ["DATABASE_URL"] = ""
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+
 from app import app, get_db
+import app as app_module
+
+
+def _dispose_test_database():
+    if app_module._database_engine is not None:
+        app_module._database_engine.dispose()
+
+
+atexit.register(_dispose_test_database)
 
 def run_tests():
     print("=" * 70)

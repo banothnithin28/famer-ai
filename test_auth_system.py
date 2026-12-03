@@ -3,16 +3,37 @@ Comprehensive Automated Test Suite for Farmer AI Authentication & Forgot Passwor
 Validates all 16 authentication & security requirements + regression on core Farmer AI features.
 """
 
+import atexit
 import os
 import json
+import secrets
+import tempfile
 import time
 import sqlite3
 import datetime
+from pathlib import Path
 from unittest.mock import patch
 from werkzeug.security import generate_password_hash, check_password_hash
 
 # Ensure test DB or clean environment
+_TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="farmer-ai-auth-tests-")
+_TEST_ROOT = Path(_TEST_DIRECTORY.name)
+os.environ["DB_PATH"] = str(_TEST_ROOT / "farmer_auth_test.db")
+os.environ["UPLOAD_FOLDER"] = str(_TEST_ROOT / "uploads")
+os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
+os.environ["DATABASE_URL"] = ""
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+
 from app import app, get_db
+import app as app_module
+
+
+def _dispose_test_database():
+    if app_module._database_engine is not None:
+        app_module._database_engine.dispose()
+
+
+atexit.register(_dispose_test_database)
 
 def run_all_tests():
     print("=" * 70)

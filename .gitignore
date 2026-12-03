@@ -26,3 +26,4 @@ uploads/
 # Local project archives
 *.zip
 farmer_ai_staging_connection.txt
+.neon

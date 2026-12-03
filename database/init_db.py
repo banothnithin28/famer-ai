@@ -6,6 +6,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 def init_db(db_path=None):
+    if os.getenv('DATABASE_URL'):
+        raise RuntimeError(
+            "database/init_db.py only initializes SQLite. "
+            "Run 'alembic upgrade head' to manage PostgreSQL schema."
+        )
+
     db_path = db_path or os.getenv('DB_PATH', os.path.join(os.path.dirname(__file__), 'farmer.db'))
     schema_path = os.path.join(os.path.dirname(__file__), 'schema.sql')
 

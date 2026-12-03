@@ -1,3 +1,4 @@
+import atexit
 import contextlib
 import io
 import os
@@ -20,11 +21,21 @@ _TEMPORARY_ROOT = Path(_TEMPORARY_DIRECTORY.name)
 os.environ["DB_PATH"] = str(_TEMPORARY_ROOT / "farmer_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEMPORARY_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
+os.environ["DATABASE_URL"] = ""
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 with contextlib.redirect_stdout(io.StringIO()):
     import app as app_module
 
 app_module.app.config["TESTING"] = True
+
+
+def _dispose_test_database():
+    if app_module._database_engine is not None:
+        app_module._database_engine.dispose()
+
+
+atexit.register(_dispose_test_database)
 
 
 class SecurityRegressionTests(unittest.TestCase):

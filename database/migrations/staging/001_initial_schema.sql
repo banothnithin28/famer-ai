@@ -1,4 +1,4 @@
--- Farmer AI initial PostgreSQL schema for Supabase staging.
+-- Farmer AI initial PostgreSQL schema for migration staging.
 -- Generated from database.models metadata; schema only, no data is copied.
 -- Review this file before applying it to any database.
 
