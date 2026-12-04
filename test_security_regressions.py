@@ -22,6 +22,9 @@ os.environ["DB_PATH"] = str(_TEMPORARY_ROOT / "farmer_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEMPORARY_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
 os.environ["DATABASE_URL"] = ""
+os.environ["DATABASE_PROVIDER"] = "sqlite"
+os.environ["REQUIRE_POSTGRES"] = "false"
+os.environ["FLASK_ENV"] = "testing"
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 with contextlib.redirect_stdout(io.StringIO()):
@@ -567,3 +570,39 @@ class SecurityRegressionTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SECRET_KEY must be configured", result.stderr)
+
+    def test_production_database_configuration_fails_closed_without_postgres(self):
+        for label, provider, require_postgres in (
+            ("required-postgres", "neon", "true"),
+            ("sqlite-in-production", "sqlite", "false"),
+        ):
+            with self.subTest(configuration=label):
+                database_path = _TEMPORARY_ROOT / f"{label}.db"
+                child_environment = os.environ.copy()
+                child_environment.update(
+                    {
+                        "DATABASE_URL": "",
+                        "DATABASE_PROVIDER": provider,
+                        "REQUIRE_POSTGRES": require_postgres,
+                        "FLASK_ENV": "production",
+                        "FLASK_DEBUG": "false",
+                        "DB_PATH": str(database_path),
+                        "UPLOAD_FOLDER": str(
+                            _TEMPORARY_ROOT / f"{label}-uploads"
+                        ),
+                        "SECRET_KEY": secrets.token_urlsafe(32),
+                        "PYTHON_DOTENV_DISABLED": "1",
+                    }
+                )
+                result = subprocess.run(
+                    [sys.executable, "-c", "import app"],
+                    cwd=str(_PROJECT_ROOT),
+                    env=child_environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("DATABASE_URL", result.stderr)
+                self.assertFalse(database_path.exists())

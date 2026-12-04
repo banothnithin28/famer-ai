@@ -6,15 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import SQLAlchemyError
 
 from database.db import (
     DatabaseConfigurationError,
+    DatabaseConnectionError,
     DatabaseConnection,
     _bind_qmark_parameters,
     _normalize_database_value,
     _postgresql_compatible_statement,
     create_database_engine,
     resolve_database_url,
+    verify_database_connection,
 )
 from database.models import Base
 
@@ -64,6 +67,24 @@ class DatabaseRuntimeAdapterTests(unittest.TestCase):
             _normalize_database_value(value),
             "2026-12-02 15:23:00.123456",
         )
+
+    def test_connection_verification_runs_read_only_probe_and_enforces_postgres(self):
+        verify_database_connection(self.engine)
+
+        with self.assertRaisesRegex(
+            DatabaseConfigurationError, "REQUIRE_POSTGRES"
+        ):
+            verify_database_connection(self.engine, require_postgres=True)
+
+    def test_connection_failure_message_does_not_expose_driver_details(self):
+        engine = Mock()
+        engine.connect.side_effect = SQLAlchemyError("sensitive connection detail")
+
+        with self.assertRaises(DatabaseConnectionError) as error:
+            verify_database_connection(engine, require_postgres=True)
+
+        self.assertIn("SQLAlchemyError", str(error.exception))
+        self.assertNotIn("sensitive connection detail", str(error.exception))
 
     def test_render_require_mode_is_gated_and_uses_encrypted_tls(self):
         url = "postgresql+pg8000://farmer:secret@dpg-test-a/farmer_ai"

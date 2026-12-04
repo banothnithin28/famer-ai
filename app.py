@@ -44,9 +44,12 @@ from database.db import (
     DATABASE_ERRORS,
     DATABASE_INTEGRITY_ERRORS,
     DATABASE_OPERATIONAL_ERRORS,
+    DatabaseConfigurationError,
+    DatabaseConnectionError,
     DatabaseConnection,
     create_database_engine,
     resolve_database_url,
+    verify_database_connection,
 )
 from farm_context_service import build_farmer_context as build_farm_data_context
 from sqlalchemy.engine import URL
@@ -509,24 +512,55 @@ UPLOAD_FOLDER = os.path.join(app.root_path, os.getenv('UPLOAD_FOLDER', 'static/u
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 DB_PATH = os.path.join(app.root_path, os.getenv('DB_PATH', 'database/farmer.db'))
-DATABASE_URL = os.getenv('DATABASE_URL')
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip() or None
+DATABASE_PROVIDER = os.getenv('DATABASE_PROVIDER', '').strip().lower()
 REQUIRE_POSTGRES = os.getenv('REQUIRE_POSTGRES', '').strip().lower() in {
-    '1', 'true', 'yes'
+    '1', 'true', 'yes', 'on'
 }
+_local_development = (
+    os.getenv('FLASK_ENV', '').strip().lower() in {'development', 'testing'}
+)
 if DATABASE_URL:
     resolved_database_url = resolve_database_url(DATABASE_URL)
-    if (
-        REQUIRE_POSTGRES
-        and resolved_database_url.drivername.split('+', 1)[0] != 'postgresql'
-    ):
+    database_backend = resolved_database_url.drivername.split('+', 1)[0]
+    if REQUIRE_POSTGRES and database_backend != 'postgresql':
         raise RuntimeError(
             'REQUIRE_POSTGRES is enabled, but DATABASE_URL is not PostgreSQL.'
         )
+    if database_backend != 'postgresql':
+        raise RuntimeError(
+            'DATABASE_URL must use PostgreSQL. For local SQLite development, '
+            'unset DATABASE_URL and explicitly set DATABASE_PROVIDER=sqlite.'
+        )
+    if DATABASE_PROVIDER == 'sqlite':
+        raise RuntimeError(
+            'DATABASE_PROVIDER=sqlite conflicts with the configured PostgreSQL DATABASE_URL.'
+        )
+    database_connection_url = resolved_database_url
 elif REQUIRE_POSTGRES:
     raise RuntimeError('REQUIRE_POSTGRES is enabled, but DATABASE_URL is not configured.')
-else:
+elif DATABASE_PROVIDER == 'sqlite' and _local_development:
     init_db(DB_PATH)
-_database_engine = None
+    database_connection_url = URL.create(
+        'sqlite+pysqlite', database=DB_PATH
+    )
+else:
+    raise RuntimeError(
+        'DATABASE_URL is required. SQLite is available only for local development '
+        'with DATABASE_PROVIDER=sqlite and FLASK_ENV=development.'
+    )
+
+_database_engine = create_database_engine(database_connection_url)
+try:
+    verify_database_connection(
+        _database_engine,
+        require_postgres=database_connection_url.drivername.split('+', 1)[0]
+        == 'postgresql',
+    )
+except (DatabaseConnectionError, DatabaseConfigurationError):
+    _database_engine.dispose()
+    _database_engine = None
+    raise
 
 # ML Models paths (values loaded from .env)
 CROP_MODEL_PATH = os.path.join(app.root_path, os.getenv('CROP_MODEL_PATH', 'models/crop_model.pkl'))
@@ -555,12 +589,10 @@ load_ml_models()
 
 # Database Helper
 def get_db():
-    global _database_engine
     if _database_engine is None:
-        database_url = DATABASE_URL or URL.create(
-            'sqlite+pysqlite', database=DB_PATH
+        raise RuntimeError(
+            'The application database engine was not initialized successfully.'
         )
-        _database_engine = create_database_engine(database_url)
     return DatabaseConnection(_database_engine.connect())
 
 
@@ -2155,20 +2187,16 @@ def api_decision_score():
 
 def build_farmer_context(user, plant_id=None, latitude=None, longitude=None, question=None, history=None):
     """Compatibility wrapper for the secure farm-context builder used by the chatbot."""
-    connection = get_db()
-    try:
-        return build_farm_data_context(
-            user,
-            plant_id=plant_id,
-            latitude=latitude,
-            longitude=longitude,
-            question=question,
-            history=history,
-            get_db_fn=lambda: connection,
-            fetch_weather_fn=fetch_live_weather,
-        )
-    finally:
-        connection.close()
+    return build_farm_data_context(
+        user,
+        plant_id=plant_id,
+        latitude=latitude,
+        longitude=longitude,
+        question=question,
+        history=history,
+        get_db_fn=get_db,
+        fetch_weather_fn=fetch_live_weather,
+    )
 
 
 def format_gemini_contents(history, current_message):

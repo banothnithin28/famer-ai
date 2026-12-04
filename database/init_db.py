@@ -6,10 +6,35 @@ from dotenv import load_dotenv
 load_dotenv()
 
 def init_db(db_path=None):
+    require_postgres = os.getenv('REQUIRE_POSTGRES', '').strip().lower() in {
+        '1', 'true', 'yes', 'on'
+    }
+    provider = os.getenv('DATABASE_PROVIDER', '').strip().lower()
+    environment = os.getenv('FLASK_ENV', '').strip().lower()
+
+    if require_postgres:
+        raise RuntimeError(
+            "REQUIRE_POSTGRES is enabled; SQLite initialization is disabled."
+        )
     if os.getenv('DATABASE_URL'):
         raise RuntimeError(
             "database/init_db.py only initializes SQLite. "
             "Run 'alembic upgrade head' to manage PostgreSQL schema."
+        )
+    if provider != 'sqlite' or environment not in {'development', 'testing'}:
+        raise RuntimeError(
+            "SQLite initialization requires DATABASE_PROVIDER=sqlite and a local "
+            "development or testing environment."
+        )
+
+    demo_email = os.getenv('DEMO_USER_EMAIL', '').strip().lower()
+    demo_password = os.getenv('DEMO_USER_PASSWORD', '')
+    demo_name = os.getenv('DEMO_USER_NAME', '').strip()
+    demo_location = os.getenv('DEMO_USER_LOCATION', 'Telangana').strip()
+    demo_language = os.getenv('DEMO_USER_LANGUAGE', 'te').strip()
+    if demo_password and (not demo_email or not demo_name):
+        raise RuntimeError(
+            "Demo account seeding requires DEMO_USER_EMAIL and DEMO_USER_NAME."
         )
 
     db_path = db_path or os.getenv('DB_PATH', os.path.join(os.path.dirname(__file__), 'farmer.db'))
@@ -23,23 +48,24 @@ def init_db(db_path=None):
     with open(schema_path, 'r', encoding='utf-8') as f:
         cursor.executescript(f.read())
 
-    # Insert default demo user if not exists
-    cursor.execute("SELECT id FROM users WHERE email = ?", ("ramesh@farmer.ai",))
-    user = cursor.fetchone()
-    if not user:
-        pwd_hash = generate_password_hash("password123")
-        cursor.execute(
-            "INSERT INTO users (name, email, password_hash, location, language) VALUES (?, ?, ?, ?, ?)",
-            ("Ramesh", "ramesh@farmer.ai", pwd_hash, "Telangana", "te")
-        )
-        user_id = cursor.lastrowid
-        cursor.execute(
-            "INSERT INTO farmer_profiles (user_id, farm_size_acres, soil_type, primary_crop) VALUES (?, ?, ?, ?)",
-            (user_id, 8.5, "Black", "Cotton")
-        )
-        print("[OK] Created demo farmer user: ramesh@farmer.ai / password123 (Telangana - Telugu)")
-    else:
-        user_id = user[0]
+    if demo_password:
+        cursor.execute("SELECT id FROM users WHERE email = ?", (demo_email,))
+        user = cursor.fetchone()
+        if not user:
+            pwd_hash = generate_password_hash(demo_password)
+            cursor.execute(
+                "INSERT INTO users (name, email, password_hash, location, language) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (demo_name, demo_email, pwd_hash, demo_location, demo_language)
+            )
+            user_id = cursor.lastrowid
+            cursor.execute(
+                "INSERT INTO farmer_profiles "
+                "(user_id, farm_size_acres, soil_type, primary_crop) "
+                "VALUES (?, ?, ?, ?)",
+                (user_id, 8.5, "Black", "Cotton")
+            )
+            print("[OK] Created configured demo farmer user.")
 
     # Check and add last_login_at column to users if missing
     cursor.execute("PRAGMA table_info(users)")

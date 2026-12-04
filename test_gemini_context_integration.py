@@ -11,6 +11,9 @@ os.environ["DB_PATH"] = str(_TEST_ROOT / "farmer_context_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEST_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
 os.environ["DATABASE_URL"] = ""
+os.environ["DATABASE_PROVIDER"] = "sqlite"
+os.environ["REQUIRE_POSTGRES"] = "false"
+os.environ["FLASK_ENV"] = "testing"
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from app import app, get_db, build_farmer_context
@@ -129,3 +132,14 @@ def test_build_farmer_context_uses_authenticated_farmer_data_only():
 
     assert other_context['expenses']['total_amount'] == 0.0, other_context
     assert other_context['expenses']['count'] == 0
+
+
+def test_context_builder_requires_the_application_database_provider():
+    from farm_context_service import build_farmer_context as build_context
+
+    try:
+        build_context({"id": 1})
+    except RuntimeError as error:
+        assert "database connection provider is required" in str(error)
+    else:
+        raise AssertionError("Context builder unexpectedly fell back to SQLite.")

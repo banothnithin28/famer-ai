@@ -305,11 +305,40 @@ class DatabaseFoundationTests(unittest.TestCase):
             target = Path(temporary_directory) / "must-not-be-created.sqlite"
             with patch.dict(
                 os.environ,
-                {"DATABASE_URL": "postgresql://not-used.invalid/farmer_ai"},
+                {
+                    "DATABASE_URL": "postgresql://not-used.invalid/farmer_ai",
+                    "REQUIRE_POSTGRES": "",
+                },
             ):
                 with self.assertRaisesRegex(RuntimeError, "only initializes SQLite"):
                     init_db(target)
             self.assertFalse(target.exists())
+
+    def test_sqlite_initializer_does_not_seed_demo_account_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            target = Path(temporary_directory) / "no-demo-user.sqlite"
+            environment = {
+                "DATABASE_URL": "",
+                "DATABASE_PROVIDER": "sqlite",
+                "REQUIRE_POSTGRES": "false",
+                "FLASK_ENV": "testing",
+                "DEMO_USER_EMAIL": "demo@example.com",
+                "DEMO_USER_PASSWORD": "",
+                "DEMO_USER_NAME": "Demo User",
+                "PYTHON_DOTENV_DISABLED": "1",
+            }
+            with patch.dict(os.environ, environment):
+                init_db(target)
+
+            connection = sqlite3.connect(target)
+            try:
+                user_count = connection.execute(
+                    "SELECT COUNT(*) FROM users"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+
+            self.assertEqual(user_count, 0)
 
     def test_models_match_schema_and_init_indexes_in_temporary_sqlite(self):
         self.assertEqual(set(Base.metadata.tables), EXPECTED_TABLES)

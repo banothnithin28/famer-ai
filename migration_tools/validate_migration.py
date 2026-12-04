@@ -21,7 +21,9 @@ from migration_tools.common import (
     verify_export_bundle,
 )
 from migration_tools.postgres_import import (
+    ALEMBIC_BASE_REVISION,
     DESTINATION_ENVIRONMENT_VARIABLE,
+    RENDER_DESTINATION_ENVIRONMENT_VARIABLE,
     validate_destination,
 )
 
@@ -173,7 +175,16 @@ def validate_postgres_export(
             inspector = inspect(connection)
             target_names = set(inspector.get_table_names(schema="public"))
             source_names = {table["name"] for table in manifest["tables"]}
-            table_count_match = target_names == source_names
+            table_count_match = (
+                "alembic_version" in target_names
+                and target_names - {"alembic_version"} == source_names
+            )
+            migration_revision_match = False
+            if "alembic_version" in target_names:
+                revisions = connection.execute(
+                    text("SELECT version_num FROM public.alembic_version")
+                ).scalars().all()
+                migration_revision_match = revisions == [ALEMBIC_BASE_REVISION]
 
             for table in manifest["tables"]:
                 name = table["name"]
@@ -279,6 +290,7 @@ def validate_postgres_export(
     return {
         "destination": destination_label,
         "table_count_match": table_count_match,
+        "migration_revision_match": migration_revision_match,
         "tables": table_results,
     }
 
@@ -294,7 +306,13 @@ def _print_report(report: dict[str, Any]) -> bool:
 
     print("DESTINATION=" + report["destination"])
     print("TABLE_COUNT=" + ("PASS" if report["table_count_match"] else "FAIL"))
-    success = bool(report["table_count_match"])
+    print(
+        "ALEMBIC_REVISION="
+        + ("PASS" if report["migration_revision_match"] else "FAIL")
+    )
+    success = bool(
+        report["table_count_match"] and report["migration_revision_match"]
+    )
     for name, checks in sorted(report["tables"].items()):
         failed = [check for check, passed in checks.items() if not passed]
         if failed:
@@ -326,10 +344,16 @@ def main(argv: list[str] | None = None) -> int:
                 )
             report = validate_export(args.export_dir)
         else:
-            raw_url = os.environ.get(DESTINATION_ENVIRONMENT_VARIABLE)
+            destination_environment_variable = (
+                RENDER_DESTINATION_ENVIRONMENT_VARIABLE
+                if os.environ.get("DATABASE_PROVIDER", "").strip().lower() == "render"
+                else DESTINATION_ENVIRONMENT_VARIABLE
+            )
+            raw_url = os.environ.get(destination_environment_variable)
             if not raw_url:
                 raise MigrationToolError(
-                    f"{DESTINATION_ENVIRONMENT_VARIABLE} is not set; no .env file is read."
+                    "The approved migration destination environment variable is not set; "
+                    "no .env file is read."
                 )
             report = validate_postgres_export(
                 args.export_dir,

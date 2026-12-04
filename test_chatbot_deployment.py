@@ -16,6 +16,9 @@ os.environ["DB_PATH"] = str(_TEMPORARY_ROOT / "farmer_chat_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEMPORARY_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
 os.environ["DATABASE_URL"] = ""
+os.environ["DATABASE_PROVIDER"] = "sqlite"
+os.environ["REQUIRE_POSTGRES"] = "false"
+os.environ["FLASK_ENV"] = "testing"
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 with contextlib.redirect_stdout(io.StringIO()):

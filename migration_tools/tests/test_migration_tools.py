@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from migration_tools.common import (
     MigrationToolError,
@@ -15,6 +16,7 @@ from migration_tools.common import (
     verify_export_bundle,
 )
 from migration_tools.postgres_import import (
+    RENDER_TEST_DATABASE,
     STAGING_PROJECT_REFERENCE,
     dependency_order,
     validate_destination,
@@ -193,7 +195,7 @@ class MigrationToolsTests(unittest.TestCase):
         with self.assertRaises(MigrationToolError):
             validate_destination(
                 "postgresql+pg8000://postgres."
-                f"{STAGING_PROJECT_REFERENCE}@other.pooler.supabase.com/postgres"
+                f"{STAGING_PROJECT_REFERENCE}@other.invalid/postgres"
                 "?sslmode=verify-full",
                 f"staging:{STAGING_PROJECT_REFERENCE}",
             )
@@ -217,6 +219,43 @@ class MigrationToolsTests(unittest.TestCase):
                 "postgresql+pg8000://tester@localhost/farmer_ai",
                 "local-test:farmer_ai",
             )
+
+    def test_destination_guard_accepts_only_explicitly_allowlisted_render_test_db(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {
+                "DATABASE_PROVIDER": "render",
+                "DATABASE_SSL_MODE": "require",
+                "MIGRATION_RENDER_TEST_HOST": "dpg-test-a",
+            },
+        ):
+            url, label = validate_destination(
+                "postgres://farmer:secret@dpg-test-a:5432/"
+                f"{RENDER_TEST_DATABASE}",
+                f"render-test:{RENDER_TEST_DATABASE}",
+            )
+
+        self.assertEqual(url.drivername, "postgresql+pg8000")
+        self.assertEqual(url.query["sslmode"], "require")
+        self.assertEqual(
+            label, "explicitly allowlisted Render migration-test database"
+        )
+
+    def test_destination_guard_rejects_unallowlisted_render_host(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {
+                "DATABASE_PROVIDER": "render",
+                "DATABASE_SSL_MODE": "require",
+                "MIGRATION_RENDER_TEST_HOST": "dpg-test-a",
+            },
+        ):
+            with self.assertRaises(MigrationToolError):
+                validate_destination(
+                    "postgres://farmer:secret@dpg-production-b:5432/"
+                    f"{RENDER_TEST_DATABASE}",
+                    f"render-test:{RENDER_TEST_DATABASE}",
+                )
 
     def test_manifest_contains_no_local_source_path(self) -> None:
         output = self.root / "export"

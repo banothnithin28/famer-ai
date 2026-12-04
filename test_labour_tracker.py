@@ -452,6 +452,9 @@ def run_tests():
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "DATABASE_URL",
+        "DATABASE_PROVIDER",
+        "REQUIRE_POSTGRES",
+        "FLASK_ENV",
         "PYTHON_DOTENV_DISABLED",
     )
     previous_environment = {
@@ -475,6 +478,9 @@ def run_tests():
             os.environ["GEMINI_API_KEY"] = ""
             os.environ["GOOGLE_API_KEY"] = ""
             os.environ["DATABASE_URL"] = ""
+            os.environ["DATABASE_PROVIDER"] = "sqlite"
+            os.environ["REQUIRE_POSTGRES"] = "false"
+            os.environ["FLASK_ENV"] = "testing"
             os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
             try:

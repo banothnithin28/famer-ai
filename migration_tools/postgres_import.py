@@ -9,10 +9,14 @@ from typing import Any
 
 from sqlalchemy import inspect, text
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
-from database.db import DatabaseConfigurationError, create_database_engine
+from database.db import (
+    DatabaseConfigurationError,
+    create_database_engine,
+    resolve_database_url,
+)
 from database.models import Base
 from migration_tools.common import (
     MigrationToolError,
@@ -26,6 +30,10 @@ from migration_tools.common import (
 STAGING_PROJECT_REFERENCE = "outlhivwrknmbtghsgmr"
 STAGING_POOLER_HOST = "aws-1-ap-southeast-1.pooler.supabase.com"
 DESTINATION_ENVIRONMENT_VARIABLE = "MIGRATION_TEST_DATABASE_URL"
+RENDER_DESTINATION_ENVIRONMENT_VARIABLE = "MIGRATION_RENDER_TEST_DATABASE_URL"
+RENDER_TEST_HOST_ENVIRONMENT_VARIABLE = "MIGRATION_RENDER_TEST_HOST"
+RENDER_TEST_DATABASE = "farmer_ai_migration_test"
+ALEMBIC_BASE_REVISION = "0001_initial_schema"
 DEFAULT_BATCH_SIZE = 500
 
 
@@ -34,8 +42,8 @@ def validate_destination(
     confirmation: str | None,
 ) -> tuple[URL, str]:
     try:
-        url = make_url(raw_url)
-    except (ArgumentError, TypeError, AttributeError):
+        url = resolve_database_url(raw_url)
+    except (DatabaseConfigurationError, ArgumentError, TypeError, AttributeError):
         raise MigrationToolError("Destination URL is invalid; details withheld.") from None
 
     if url.drivername != "postgresql+pg8000":
@@ -48,10 +56,12 @@ def validate_destination(
     database = url.database.lower()
     query = dict(url.query)
     sslmode = query.get("sslmode")
-    if isinstance(sslmode, tuple) or sslmode != "verify-full":
-        raise MigrationToolError("Destination must use sslmode=verify-full.")
+    if isinstance(sslmode, tuple):
+        raise MigrationToolError("Destination sslmode must be specified at most once.")
 
     if host in {"localhost", "127.0.0.1", "::1"}:
+        if sslmode != "verify-full":
+            raise MigrationToolError("Local destination must use sslmode=verify-full.")
         if database != "farmer_ai_migration_test":
             raise MigrationToolError("Local destination must be farmer_ai_migration_test.")
         expected_confirmation = f"local-test:{url.database}"
@@ -62,6 +72,8 @@ def validate_destination(
         and database == "postgres"
         and username == f"postgres.{STAGING_PROJECT_REFERENCE}"
     ):
+        if sslmode != "verify-full":
+            raise MigrationToolError("Staging destination must use sslmode=verify-full.")
         ca_path = query.get("sslrootcert")
         if isinstance(ca_path, tuple) or not ca_path:
             raise MigrationToolError("Staging destination requires a CA certificate.")
@@ -74,6 +86,21 @@ def validate_destination(
             raise MigrationToolError("Staging destination credentials are incomplete.")
         expected_confirmation = f"staging:{STAGING_PROJECT_REFERENCE}"
         label = f"verified staging project {STAGING_PROJECT_REFERENCE}"
+    elif (
+        os.environ.get("DATABASE_PROVIDER", "").strip().lower() == "render"
+        and host
+        == os.environ.get(RENDER_TEST_HOST_ENVIRONMENT_VARIABLE, "")
+        .strip()
+        .lower()
+        .rstrip(".")
+        and database == RENDER_TEST_DATABASE
+        and url.port == 5432
+        and sslmode == "require"
+        and username
+        and url.password is not None
+    ):
+        expected_confirmation = f"render-test:{RENDER_TEST_DATABASE}"
+        label = "explicitly allowlisted Render migration-test database"
     else:
         raise MigrationToolError("Destination is not an approved test or staging endpoint.")
 
@@ -117,8 +144,14 @@ def _verify_target_schema(connection: Any, tables: list[dict[str, Any]]) -> None
     inspector = inspect(connection)
     available = set(inspector.get_table_names(schema="public"))
     expected_names = {table["name"] for table in tables}
-    if available != expected_names:
+    application_names = available - {"alembic_version"}
+    if "alembic_version" not in available or application_names != expected_names:
         raise MigrationToolError("Destination table set does not match the export schema.")
+    revisions = connection.execute(
+        text("SELECT version_num FROM public.alembic_version")
+    ).scalars().all()
+    if revisions != [ALEMBIC_BASE_REVISION]:
+        raise MigrationToolError("Destination is not at the expected Alembic migration revision.")
 
     for table in tables:
         name = table["name"]
@@ -310,7 +343,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--confirm-destination",
-        help="Use local-test:<database> or staging:<verified-project-reference>.",
+        help=(
+            "Use local-test:<database>, staging:<verified-project-reference>, "
+            "or render-test:farmer_ai_migration_test."
+        ),
     )
     args = parser.parse_args(argv)
     try:
@@ -331,9 +367,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         raw_url = os.environ.get(DESTINATION_ENVIRONMENT_VARIABLE)
+        if os.environ.get("DATABASE_PROVIDER", "").strip().lower() == "render":
+            raw_url = os.environ.get(RENDER_DESTINATION_ENVIRONMENT_VARIABLE)
         if not raw_url:
             raise MigrationToolError(
-                f"{DESTINATION_ENVIRONMENT_VARIABLE} is not set; no .env file is read."
+                "The approved migration destination environment variable is not set; "
+                "no .env file is read."
             )
         result = import_export(
             args.export_dir,

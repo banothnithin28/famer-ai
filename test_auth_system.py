@@ -22,6 +22,9 @@ os.environ["DB_PATH"] = str(_TEST_ROOT / "farmer_auth_test.db")
 os.environ["UPLOAD_FOLDER"] = str(_TEST_ROOT / "uploads")
 os.environ["SECRET_KEY"] = secrets.token_urlsafe(32)
 os.environ["DATABASE_URL"] = ""
+os.environ["DATABASE_PROVIDER"] = "sqlite"
+os.environ["REQUIRE_POSTGRES"] = "false"
+os.environ["FLASK_ENV"] = "testing"
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 from app import app, get_db

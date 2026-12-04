@@ -33,6 +33,10 @@ class DatabaseConfigurationError(RuntimeError):
     """Raised when DATABASE_URL is missing or unsupported."""
 
 
+class DatabaseConnectionError(RuntimeError):
+    """Raised when the configured database cannot be reached."""
+
+
 class DatabaseRow(Mapping[str, Any]):
     """Mapping-style row that also preserves the positional access used by the app."""
 
@@ -417,6 +421,26 @@ def create_database_engine(database_url: str | URL | None = None) -> Engine:
                 cursor.close()
 
     return engine
+
+
+def verify_database_connection(
+    engine: Engine, *, require_postgres: bool = False
+) -> None:
+    """Open and verify a database connection without changing stored data."""
+    try:
+        with engine.connect() as connection:
+            if require_postgres and connection.dialect.name != "postgresql":
+                raise DatabaseConfigurationError(
+                    "REQUIRE_POSTGRES is enabled, but the database is not PostgreSQL."
+                )
+            connection.exec_driver_sql("SELECT 1")
+    except DatabaseConfigurationError:
+        raise
+    except (SQLAlchemyError, sqlite3.Error) as exc:
+        raise DatabaseConnectionError(
+            "The configured database could not be reached "
+            f"({type(exc).__name__}). Check DATABASE_URL and database availability."
+        ) from None
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:

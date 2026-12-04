@@ -659,8 +659,10 @@ def build_farmer_context(user, plant_id=None, latitude=None, longitude=None, que
         }
     }
 
-    # Open DB connection
-    conn = get_db_fn() if get_db_fn else sqlite3.connect('database/farmer.db')
+    if get_db_fn is None:
+        raise RuntimeError('A database connection provider is required.')
+
+    conn = get_db_fn()
     conn.row_factory = sqlite3.Row
 
     try:
@@ -762,8 +764,7 @@ def build_farmer_context(user, plant_id=None, latitude=None, longitude=None, que
             context['plant_health'] = query_plant_health(conn, user_id, crop=crop, plant_id=plant_id)
 
     finally:
-        if not get_db_fn:
-            conn.close()
+        conn.close()
 
     # 9. Live Weather & Smart Irrigation
     if latitude is not None and longitude is not None and ('weather' in intents or 'general_farming' in intents):
