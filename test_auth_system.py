@@ -11,6 +11,7 @@ import tempfile
 import time
 import sqlite3
 import datetime
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -137,14 +138,46 @@ def run_all_tests():
     # TEST 5: Real email OTP sending (check configuration behavior)
     # -------------------------------------------------------------
     print("\n[Test 5] Testing Real Email OTP Sending Requirement...")
-    # Test behavior when SMTP is not configured or fails
-    with patch.dict(os.environ, {"EMAIL_HOST": "", "EMAIL_USERNAME": "", "EMAIL_PASSWORD": ""}):
+    # Test behavior when Resend is not configured
+    with patch.dict(os.environ, {"RESEND_API_KEY": "", "EMAIL_FROM": ""}):
         res = client.post('/api/auth/forgot-password', json={"email": test_user_email})
         data = res.get_json() or {}
-        assert res.status_code == 503, f"Expected 503 when SMTP unconfigured, got {res.status_code}: {data}"
+        assert res.status_code == 503, f"Expected 503 when Resend is unconfigured, got {res.status_code}: {data}"
         assert "not configured" in data.get('error', '').lower()
-        print("  -> Passed: Accurately reports 503 when SMTP credentials are missing without faking.")
+        print("  -> Passed: Accurately reports 503 when Resend configuration is missing without faking.")
     results['5_real_email_otp_sending'] = True
+
+    # -------------------------------------------------------------
+    # TEST 17: Resend payload uses configured sender and account email
+    # -------------------------------------------------------------
+    print("\n[Test 17] Testing Resend email payload...")
+    test_otp = "654321"
+    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key", "EMAIL_FROM": "onboarding@resend.dev"}), \
+            patch('app.resend.Emails.send', return_value=SimpleNamespace(id="resend-test-id")) as resend_send:
+        app_module.send_password_reset_email(test_user_email, test_otp)
+        resend_payload = resend_send.call_args.args[0]
+        assert resend_payload['from'] == 'onboarding@resend.dev'
+        assert resend_payload['to'] == [test_user_email]
+        assert test_otp in resend_payload['text']
+        assert test_otp in resend_payload['html']
+    print("  -> Passed: Resend receives the configured sender, actual account email, and OTP content.")
+    results['17_resend_payload'] = True
+
+    # -------------------------------------------------------------
+    # TEST 18: Provider errors do not leak secrets or OTPs
+    # -------------------------------------------------------------
+    print("\n[Test 18] Testing safe Resend failure handling...")
+    sensitive_error = "provider detail re_secret_key OTP=654321"
+    with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key", "EMAIL_FROM": "onboarding@resend.dev"}), \
+            patch('app.resend.Emails.send', side_effect=RuntimeError(sensitive_error)), \
+            patch.object(app.logger, 'error') as error_logger:
+        res = client.post('/api/auth/forgot-password', json={"email": test_user_email})
+        data = res.get_json() or {}
+        assert res.status_code == 502, f"Expected 502 on Resend failure, got {res.status_code}: {data}"
+        assert sensitive_error not in json.dumps(data)
+        assert sensitive_error not in repr(error_logger.call_args_list)
+    print("  -> Passed: Delivery failure response and application logs omit provider details and OTPs.")
+    results['18_resend_failure_safety'] = True
 
     # -------------------------------------------------------------
     # TEST 4: Forgot Password Flow (with mock SMTP delivery)
@@ -347,7 +380,7 @@ def run_all_tests():
     print("  -> Passed: Core Farmer AI features (Crop recommendation, Weather, Dashboard summary) work as expected.")
 
     print("\n" + "=" * 70)
-    print("                    ALL 16 TESTS PASSED SUCCESSFULLY! ")
+    print(f"                    ALL {len(results)} TESTS PASSED SUCCESSFULLY! ")
     print("=" * 70)
     for k, v in results.items():
         print(f"  [OK] {k}: {'PASS' if v else 'FAIL'}")

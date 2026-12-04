@@ -5,14 +5,10 @@ import pickle
 import re
 import secrets
 
-import smtplib
 import hashlib
 import threading
 import time
 import warnings
-from email.message import EmailMessage
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from urllib.parse import urlencode, unquote
 from urllib.request import Request, urlopen
 import webbrowser
@@ -38,6 +34,7 @@ from dotenv import load_dotenv
 
 from google import genai
 from google.genai import types
+import resend
 
 from database.init_db import init_db
 from database.db import (
@@ -1015,33 +1012,21 @@ def api_auth_register():
         conn.close()
 
 
+class EmailConfigurationError(RuntimeError):
+    pass
+
+
+class EmailDeliveryError(RuntimeError):
+    pass
+
+
 def send_password_reset_email(to_email, otp):
-    """
-    Sends a secure 6-digit OTP email to the user for password reset.
-    Configured via environment variables:
-      - EMAIL_HOST (e.g. smtp.gmail.com)
-      - EMAIL_PORT (e.g. 587 or 465)
-      - EMAIL_USERNAME (e.g. your-email@gmail.com)
-      - EMAIL_PASSWORD (e.g. 16-character Gmail App Password)
-      - EMAIL_FROM (optional, defaults to EMAIL_USERNAME)
-      - EMAIL_USE_SSL (optional, 'True' for port 465 SSL, otherwise STARTTLS on 587)
-    """
-    host = os.getenv('EMAIL_HOST', '').strip()
-    port_str = os.getenv('EMAIL_PORT', '587').strip()
-    username = os.getenv('EMAIL_USERNAME', '').strip()
-    password = os.getenv('EMAIL_PASSWORD', '').strip()
-    if 'gmail' in host.lower():
-        password = password.replace(' ', '')
-    sender = os.getenv('EMAIL_FROM', '').strip() or username
-
-    if not host or not username or not password:
-        app.logger.warning("SMTP credentials incomplete. Please configure EMAIL_HOST, EMAIL_USERNAME, and EMAIL_PASSWORD.")
-        raise RuntimeError("SMTP email service is not configured on this server.")
-
-    try:
-        port = int(port_str)
-    except ValueError:
-        port = 587
+    """Send the password-reset OTP through Resend's HTTPS API."""
+    api_key = os.getenv('RESEND_API_KEY', '').strip()
+    sender = os.getenv('EMAIL_FROM', '').strip()
+    if not api_key or not sender:
+        app.logger.warning("Resend email configuration is incomplete.")
+        raise EmailConfigurationError("Email delivery is not configured.")
 
     subject = "Farmer AI - Password Reset Verification Code"
 
@@ -1096,32 +1081,22 @@ If you did not request a password reset, you can safely ignore this email. Your 
 </body>
 </html>"""
 
-    msg = MIMEMultipart('alternative')
-    msg['Subject'] = subject
-    msg['From'] = f"Farmer AI <{sender}>"
-    msg['To'] = to_email
-
-    msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
-    msg.attach(MIMEText(html_content, 'html', 'utf-8'))
-
-    use_ssl = (os.getenv('EMAIL_USE_SSL', '').strip().lower() in ('true', '1', 'yes')) or port == 465
-
-    if use_ssl:
-        server = smtplib.SMTP_SSL(host, port, timeout=15)
-    else:
-        server = smtplib.SMTP(host, port, timeout=15)
-        server.ehlo()
-        server.starttls()
-        server.ehlo()
-
+    resend.api_key = api_key
     try:
-        server.login(username, password)
-        server.sendmail(sender, [to_email], msg.as_string())
-    finally:
-        try:
-            server.quit()
-        except Exception:
-            pass
+        response = resend.Emails.send({
+            "from": sender,
+            "to": [to_email],
+            "subject": subject,
+            "text": text_content,
+            "html": html_content,
+        })
+    except Exception as error:
+        app.logger.error("Resend email request failed (exception_type=%s).", type(error).__name__)
+        raise EmailDeliveryError("Email delivery failed.") from None
+
+    if not getattr(response, 'id', None):
+        app.logger.error("Resend email request returned no acceptance identifier.")
+        raise EmailDeliveryError("Email delivery failed.")
 
 
 @app.route('/api/auth/forgot-password', methods=['POST'])
@@ -1184,20 +1159,27 @@ def api_auth_forgot_password():
     # Send real OTP to registered email
     try:
         send_password_reset_email(user['email'], otp)
-    except RuntimeError as re_err:
+    except EmailConfigurationError:
         conn.close()
-        app.logger.warning("SMTP email service not configured: %s", str(re_err))
+        app.logger.warning("Password reset email unavailable because Resend is not configured.")
         return jsonify({
             'success': False,
-            'error': 'Email delivery service is not configured on this server. Please set SMTP environment variables in .env.'
+            'error': 'Email delivery is not configured on this server. Please contact support.'
         }), 503
-    except Exception:
+    except EmailDeliveryError:
         conn.close()
-        app.logger.exception("Failed to deliver password reset email")
+        app.logger.error("Password reset email delivery failed.")
         return jsonify({
             'success': False,
-            'error': 'Failed to deliver verification email. Please check your email address or try again later.'
-        }), 500
+            'error': 'We could not send the verification email. Please try again later.'
+        }), 502
+    except Exception as error:
+        conn.close()
+        app.logger.error("Unexpected password reset email error (exception_type=%s).", type(error).__name__)
+        return jsonify({
+            'success': False,
+            'error': 'We could not send the verification email. Please try again later.'
+        }), 502
 
     # Invalidate any previous unused OTPs for this user
     conn.execute(
@@ -1220,7 +1202,7 @@ def api_auth_forgot_password():
     # Response NEVER contains the OTP
     return jsonify({
         'success': True,
-        'message': f"A 6-digit verification code has been sent to {user['email']}."
+        'message': f"A 6-digit verification email was accepted for delivery to {user['email']}."
     })
 
 
