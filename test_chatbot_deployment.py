@@ -157,6 +157,30 @@ class ChatbotDeploymentTests(unittest.TestCase):
             {"configured": True, "backend": "postgresql", "connected": True},
         )
 
+    def test_health_rejects_non_postgresql_backend_when_postgres_is_required(self):
+        connection = SimpleNamespace(
+            dialect_name="sqlite",
+            execute=lambda _statement: None,
+            close=lambda: None,
+        )
+        with (
+            patch.object(
+                app_module,
+                "DATABASE_URL",
+                "postgresql+pg8000://localhost/farmer_ai_test",
+            ),
+            patch.object(app_module, "REQUIRE_POSTGRES", True),
+            patch.dict(os.environ, {"DATABASE_PROVIDER": "render"}),
+            patch.object(app_module, "get_db", return_value=connection),
+        ):
+            response = self.client.get("/api/health")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.get_json()["database"],
+            {"configured": True, "backend": "sqlite", "connected": True},
+        )
+
     def test_health_returns_service_unavailable_when_database_connection_fails(self):
         from sqlalchemy.exc import SQLAlchemyError
 

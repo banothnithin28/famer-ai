@@ -2357,6 +2357,17 @@ def api_health():
     try:
         connection = get_db()
         database_backend = connection.dialect_name
+        if REQUIRE_POSTGRES and database_backend != 'postgresql':
+            return jsonify({
+                'status': 'error',
+                'database': {
+                    'configured': database_configured,
+                    'backend': database_backend,
+                    'connected': True,
+                },
+                'ai_configured': ai_ready,
+                'ai_model': _VERIFIED_GEMINI_MODEL or _PRIMARY_GEMINI_MODEL,
+            }), 503
         connection.execute('SELECT 1')
     except DATABASE_ERRORS:
         app.logger.exception('Database health check failed')

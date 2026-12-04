@@ -25,7 +25,7 @@ target_metadata = Base.metadata
 def run_migrations_offline() -> None:
     url = resolve_database_url(os.environ.get("DATABASE_URL"))
     context.configure(
-        url=url.render_as_string(hide_password=False),
+        url=url.render_as_string(hide_password=True),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -38,6 +38,9 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     engine = create_database_engine()
     try:
+        logging.getLogger("alembic").info(
+            "Opening database connection for migrations."
+        )
         with engine.connect() as connection:
             context.configure(
                 connection=connection,
